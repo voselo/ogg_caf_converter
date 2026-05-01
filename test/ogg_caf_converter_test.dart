@@ -1,8 +1,140 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ogg_caf_converter/models/caf_models.dart';
+import 'package:ogg_caf_converter/models/ogg_models.dart';
 import 'package:ogg_caf_converter/ogg_caf_converter.dart';
 import 'package:test/test.dart';
+
+Future<String?> _findExecutable(String name) async {
+  final ProcessResult result = await Process.run('which', <String>[name]);
+  if (result.exitCode != 0) {
+    return null;
+  }
+
+  final String path = (result.stdout as String).trim();
+  return path.isEmpty ? null : path;
+}
+
+Future<bool> _afconvertSupportsOpus(String path) async {
+  final ProcessResult result = await Process.run(path, <String>['-hf']);
+  final String formats =
+      '${result.stdout as String}\n${result.stderr as String}';
+  return formats.contains("'Oggf'") &&
+      formats.contains("'caff'") &&
+      formats.contains("'opus'");
+}
+
+Future<List<Uint8List>> _readOggAudioPackets(String path) async {
+  final OggReader reader = OggReader(path);
+  final List<Uint8List> packets = <Uint8List>[];
+  await reader.readHeaders();
+
+  while (true) {
+    final OggPageResult page = await reader.parseNextPage();
+    if (page.error != null) {
+      break;
+    }
+
+    if (page.segments.isNotEmpty &&
+        String.fromCharCodes(page.segments.first.take(8).toList()) ==
+            'OpusTags') {
+      continue;
+    }
+
+    packets.addAll(page.segments);
+  }
+
+  await reader.close();
+  return packets;
+}
+
+Future<(AudioFormat, PacketTable, Uint8List)> _readCafContents(
+    String path) async {
+  final CafReader reader = CafReader(path);
+  final Uint8List bytes = await File(path).readAsBytes();
+  final AudioFormat audioFormat = reader.readAudioFormat(bytes);
+  return (
+    audioFormat,
+    reader.readPacketTable(bytes, audioFormat: audioFormat),
+    reader.readAudioData(bytes),
+  );
+}
+
+final List<int> _oggCrcLookupTable = List<int>.generate(256, (int i) {
+  int r = i << 24;
+  for (int j = 0; j < 8; j++) {
+    if ((r & 0x80000000) != 0) {
+      r = ((r << 1) ^ 0x04C11DB7) & 0xFFFFFFFF;
+    } else {
+      r = (r << 1) & 0xFFFFFFFF;
+    }
+  }
+  return r;
+});
+
+int _computeOggPageCrc(Uint8List page) {
+  final Uint8List copy = Uint8List.fromList(page);
+  copy.setRange(22, 26, <int>[0, 0, 0, 0]);
+
+  int crc = 0;
+  for (final int byte in copy) {
+    crc = ((crc << 8) & 0xFFFFFFFF) ^
+        _oggCrcLookupTable[((crc >> 24) & 0xFF) ^ byte];
+  }
+  return crc & 0xFFFFFFFF;
+}
+
+Iterable<Uint8List> _iterateOggPages(Uint8List bytes) sync* {
+  int offset = 0;
+  while (offset + pageHeaderLen <= bytes.length) {
+    final int segmentCount = bytes[offset + 26];
+    final int headerLength = pageHeaderLen + segmentCount;
+    int bodyLength = 0;
+    for (int i = 0; i < segmentCount; i++) {
+      bodyLength += bytes[offset + pageHeaderLen + i];
+    }
+
+    final int pageEnd = offset + headerLength + bodyLength;
+    if (pageEnd > bytes.length) {
+      break;
+    }
+
+    yield bytes.sublist(offset, pageEnd);
+    offset = pageEnd;
+  }
+}
+
+Uint8List _buildSyntheticOpusPacket(int length, {int toc = 0x80}) {
+  final Uint8List packet = Uint8List(length);
+  packet[0] = toc;
+  return packet;
+}
+
+OggFile _buildVariableDurationSyntheticOgg({
+  int preSkip = 0,
+  int remainderFrames = 0,
+}) {
+  final OggCafConverter syntheticConverter = OggCafConverter();
+  final List<Uint8List> packets = <Uint8List>[
+    _buildSyntheticOpusPacket(1, toc: 0x90),
+    _buildSyntheticOpusPacket(1, toc: 0x98),
+    _buildSyntheticOpusPacket(1, toc: 0x90),
+  ];
+  return syntheticConverter.buildOggFile(
+    audioData: Uint8List.fromList(
+      packets.expand((Uint8List packet) => packet).toList(),
+    ),
+    packetTable: packets.map((Uint8List packet) => packet.length).toList(),
+    channels: 1,
+    preSkip: preSkip,
+    sampleRate: opusFixedSampleRate,
+    version: 1,
+    frameSize: 0,
+    remainderFrames: remainderFrames,
+    repackage: false,
+  );
+}
 
 void main() {
   group('convertOggToCaf', () {
@@ -20,6 +152,160 @@ void main() {
       expect(File(inputFile).existsSync(), isTrue);
       // Delete the output file after completing test
       File(outputFile).deleteSync();
+    });
+
+    test('preserves OGG trimming metadata in generated CAF', () async {
+      const String inputFile = 'test_resources/test.ogg';
+      const String outputFile = 'test_resources/test_output.caf';
+      await oggCafConverter.convertOggToCaf(
+          input: inputFile, output: outputFile);
+
+      final (AudioFormat audioFormat, PacketTable packetTable, Uint8List _) =
+          await _readCafContents(outputFile);
+
+      expect(audioFormat.sampleRate, equals(48000));
+      expect(audioFormat.framesPerPacket, equals(960));
+      expect(audioFormat.channelsPerPacket, equals(1));
+      expect(packetTable.header.numberPackets, equals(151));
+      expect(packetTable.header.numberValidFrames, equals(144000));
+      expect(packetTable.header.primingFrames, equals(312));
+      expect(packetTable.header.remainderFrames, equals(648));
+
+      File(outputFile).deleteSync();
+    });
+
+    test('matches afconvert output for OGG to CAF', () async {
+      final String? afconvertPath = await _findExecutable('afconvert');
+      if (afconvertPath == null) {
+        markTestSkipped('afconvert is not available');
+      }
+      if (!await _afconvertSupportsOpus(afconvertPath!)) {
+        markTestSkipped('afconvert does not support Opus on this machine');
+      }
+
+      final Directory tempDir =
+          await Directory.systemTemp.createTemp('ogg-caf-afconvert-');
+      final String libraryOutput = '${tempDir.path}/library.caf';
+      final String referenceOutput = '${tempDir.path}/reference.caf';
+
+      try {
+        await oggCafConverter.convertOggToCaf(
+          input: 'test_resources/test.ogg',
+          output: libraryOutput,
+        );
+
+        final ProcessResult afconvertResult =
+            await Process.run(afconvertPath, <String>[
+          '-f',
+          'caff',
+          '-d',
+          'opus',
+          'test_resources/test.ogg',
+          referenceOutput,
+        ]);
+        expect(afconvertResult.exitCode, equals(0),
+            reason: afconvertResult.stderr.toString());
+
+        final (AudioFormat libFormat, PacketTable libTable, _) =
+            await _readCafContents(libraryOutput);
+        final (AudioFormat refFormat, PacketTable refTable, _) =
+            await _readCafContents(referenceOutput);
+
+        expect(libFormat.sampleRate, equals(refFormat.sampleRate));
+        expect(libFormat.framesPerPacket, equals(refFormat.framesPerPacket));
+        expect(
+            libFormat.channelsPerPacket, equals(refFormat.channelsPerPacket));
+        expect(libTable.header.numberPackets,
+            equals(refTable.header.numberPackets));
+        expect(libTable.header.numberValidFrames,
+            equals(refTable.header.numberValidFrames));
+        expect(libTable.header.primingFrames,
+            equals(refTable.header.primingFrames));
+        expect(libTable.header.remainderFrames,
+            equals(refTable.header.remainderFrames));
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test('writes packet frame entries for variable-duration OGG input',
+        () async {
+      final OggFile ogg = _buildVariableDurationSyntheticOgg();
+
+      final Directory tempDir =
+          await Directory.systemTemp.createTemp('ogg-caf-variable-frames-');
+      final String inputFile = '${tempDir.path}/input.ogg';
+      final String outputFile = '${tempDir.path}/output.caf';
+      final String roundTripFile = '${tempDir.path}/roundtrip.ogg';
+
+      try {
+        await File(inputFile).writeAsBytes(ogg.encode());
+
+        await oggCafConverter.convertOggToCaf(
+          input: inputFile,
+          output: outputFile,
+        );
+
+        final (AudioFormat audioFormat, PacketTable packetTable, _) =
+            await _readCafContents(outputFile);
+
+        expect(audioFormat.sampleRate, equals(48000));
+        expect(audioFormat.bytesPerPacket, equals(0));
+        expect(audioFormat.framesPerPacket, equals(0));
+        expect(packetTable.entries, equals(<int>[1, 1, 1]));
+        expect(packetTable.frameEntries, equals(<int>[480, 960, 480]));
+        expect(packetTable.header.numberValidFrames, equals(1920));
+
+        await oggCafConverter.convertCafToOgg(
+          input: outputFile,
+          output: roundTripFile,
+        );
+
+        final List<Uint8List> originalPackets =
+            await _readOggAudioPackets(inputFile);
+        final List<Uint8List> roundTripPackets =
+            await _readOggAudioPackets(roundTripFile);
+        expect(roundTripPackets, equals(originalPackets));
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test('preserves trim metadata for variable-duration OGG input', () async {
+      final OggFile ogg = _buildVariableDurationSyntheticOgg(
+        preSkip: 120,
+        remainderFrames: 240,
+      );
+      final Directory tempDir =
+          await Directory.systemTemp.createTemp('ogg-caf-variable-trim-');
+      final String inputFile = '${tempDir.path}/input.ogg';
+      final String outputFile = '${tempDir.path}/output.caf';
+
+      try {
+        await File(inputFile).writeAsBytes(ogg.encode());
+
+        await oggCafConverter.convertOggToCaf(
+          input: inputFile,
+          output: outputFile,
+        );
+
+        final (AudioFormat audioFormat, PacketTable packetTable, _) =
+            await _readCafContents(outputFile);
+
+        expect(audioFormat.framesPerPacket, equals(0));
+        expect(packetTable.frameEntries, equals(<int>[480, 960, 480]));
+        expect(packetTable.header.primingFrames, equals(120));
+        expect(packetTable.header.remainderFrames, equals(240));
+        expect(packetTable.header.numberValidFrames, equals(1560));
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
     });
 
     test('deletes input file after converting OGG to CAF', () async {
@@ -61,6 +347,31 @@ void main() {
   group('convertCafToOgg', () {
     final OggCafConverter oggCafConverter = OggCafConverter();
 
+    test('marks pages that begin with a continued packet', () {
+      final List<Uint8List> packets = <Uint8List>[
+        ...List<Uint8List>.generate(254, (_) => _buildSyntheticOpusPacket(1)),
+        _buildSyntheticOpusPacket(400),
+        ...List<Uint8List>.generate(3, (_) => _buildSyntheticOpusPacket(1)),
+      ];
+
+      final OggFile ogg = oggCafConverter.buildOggFile(
+        audioData: Uint8List.fromList(
+          packets.expand((Uint8List packet) => packet).toList(),
+        ),
+        packetTable: packets.map((Uint8List packet) => packet.length).toList(),
+        channels: 1,
+        preSkip: 0,
+        sampleRate: opusFixedSampleRate,
+        version: 1,
+        frameSize: 960,
+        repackage: false,
+      );
+
+      expect(ogg.pages.length, equals(4));
+      expect(ogg.pages[2].header[5], equals(0x00));
+      expect(ogg.pages[3].header[5], equals(0x05));
+    });
+
     test('converts CAF to OGG successfully', () async {
       const String inputFile = 'test_resources/test.caf';
       const String outputFile = 'test_resources/test_output.ogg';
@@ -73,6 +384,148 @@ void main() {
       expect(File(inputFile).existsSync(), isTrue);
       // Delete the output file after completing test
       File(outputFile).deleteSync();
+    });
+
+    test('preserves CAF trimming metadata in generated OGG', () async {
+      const String inputFile = 'test_resources/test.caf';
+      const String outputFile = 'test_resources/test_output.ogg';
+      await oggCafConverter.convertCafToOgg(
+          input: inputFile, output: outputFile);
+
+      final OggReader reader = OggReader(outputFile);
+      final OggHeader headers = await reader.readHeaders();
+      expect(headers.preSkip, equals(312));
+
+      final OggPageResult tagsPage = await reader.parseNextPage();
+      expect(tagsPage.pageHeader!.headerType, equals(0));
+
+      final OggPageResult audioPage = await reader.parseNextPage();
+      expect(audioPage.pageHeader!.headerType, equals(0x04));
+      expect(audioPage.pageHeader!.granulePosition, equals(144312));
+
+      await reader.close();
+      File(outputFile).deleteSync();
+    });
+
+    test('writes valid OGG CRC checksums', () async {
+      const String inputFile = 'test_resources/test.caf';
+      const String outputFile = 'test_resources/test_output.ogg';
+      await oggCafConverter.convertCafToOgg(
+          input: inputFile, output: outputFile);
+
+      final Uint8List bytes = await File(outputFile).readAsBytes();
+      for (final Uint8List page in _iterateOggPages(bytes)) {
+        final int storedChecksum =
+            ByteData.sublistView(page, 22, 26).getUint32(0, Endian.little);
+        expect(_computeOggPageCrc(page), equals(storedChecksum));
+      }
+
+      File(outputFile).deleteSync();
+    });
+
+    test('writes internally consistent OGG page metadata', () async {
+      const String inputFile = 'test_resources/test.caf';
+      const String outputFile = 'test_resources/test_output.ogg';
+      await oggCafConverter.convertCafToOgg(
+          input: inputFile, output: outputFile);
+
+      final OggReader reader = OggReader(outputFile);
+      await reader.readHeaders();
+
+      int? serialNumber;
+      int? previousSequence;
+      int previousGranulePosition = 0;
+      OggPageHeader? lastHeader;
+
+      while (true) {
+        final OggPageResult page = await reader.parseNextPage();
+        if (page.error != null) {
+          break;
+        }
+
+        final OggPageHeader header = page.pageHeader!;
+        serialNumber ??= header.serial;
+        expect(header.serial, equals(serialNumber));
+
+        if (previousSequence != null) {
+          expect(header.index, equals(previousSequence + 1));
+        }
+        previousSequence = header.index;
+
+        if (header.granulePosition != 0xFFFFFFFFFFFFFFFF) {
+          expect(header.granulePosition,
+              greaterThanOrEqualTo(previousGranulePosition));
+          previousGranulePosition = header.granulePosition;
+        }
+
+        lastHeader = header;
+      }
+
+      expect(lastHeader, isNotNull);
+      expect((lastHeader!.headerType & 0x04) != 0, isTrue);
+
+      await reader.close();
+      File(outputFile).deleteSync();
+    });
+
+    test('matches ffmpeg packet copy output for CAF to OGG', () async {
+      final String? ffmpegPath = await _findExecutable('ffmpeg');
+      if (ffmpegPath == null) {
+        markTestSkipped('ffmpeg is not available');
+      }
+
+      final Directory tempDir =
+          await Directory.systemTemp.createTemp('ogg-caf-ffmpeg-');
+      final String ffmpegOutput = '${tempDir.path}/ffmpeg.ogg';
+      final String libraryOutput = '${tempDir.path}/library.ogg';
+
+      try {
+        final ProcessResult ffmpegRemux =
+            await Process.run(ffmpegPath!, <String>[
+          '-v',
+          'error',
+          '-i',
+          'test_resources/test.caf',
+          '-c',
+          'copy',
+          ffmpegOutput,
+        ]);
+        expect(ffmpegRemux.exitCode, equals(0),
+            reason: ffmpegRemux.stderr.toString());
+
+        await oggCafConverter.convertCafToOgg(
+          input: 'test_resources/test.caf',
+          output: libraryOutput,
+        );
+
+        final ProcessResult ffmpegDecode =
+            await Process.run(ffmpegPath, <String>[
+          '-v',
+          'error',
+          '-i',
+          libraryOutput,
+          '-f',
+          'null',
+          '-',
+        ]);
+        expect(ffmpegDecode.exitCode, equals(0),
+            reason: ffmpegDecode.stderr.toString());
+
+        final List<Uint8List> expectedPackets =
+            await _readOggAudioPackets(ffmpegOutput);
+        final List<Uint8List> actualPackets =
+            await _readOggAudioPackets(libraryOutput);
+
+        expect(actualPackets.length, equals(expectedPackets.length));
+        for (int i = 0; i < actualPackets.length; i++) {
+          expect(actualPackets[i], equals(expectedPackets[i]),
+              reason: 'Packet mismatch at index $i');
+        }
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
     });
 
     test('deletes input file after converting CAF to OGG', () async {
@@ -163,6 +616,208 @@ void main() {
       expect(
         () async => oggCafConverter.convertOggToCafInMemory(input: inputFile),
         throwsA(isA<Exception>()),
+      );
+    });
+  });
+
+  group('CafReader', () {
+    test('reads empty packet tables when the packet count is zero', () {
+      final PacketTable packetTable = PacketTable(
+        header: PacketTableHeader(
+          numberPackets: 0,
+          numberValidFrames: 0,
+          primingFrames: 0,
+          remainderFrames: 0,
+        ),
+        entries: const <int>[],
+      );
+      final CafFile cafFile = CafFile(
+        fileHeader: FileHeader(
+          fileType: FourByteString('caff'),
+          fileVersion: 1,
+          fileFlags: 0,
+        ),
+        chunks: <Chunk>[
+          Chunk(
+            header: ChunkHeader(
+              chunkType: ChunkTypes.packetTable,
+              chunkSize: 24,
+            ),
+            contents: packetTable,
+          ),
+        ],
+      );
+
+      final PacketTable decoded =
+          CafReader('unused').readPacketTable(cafFile.encode());
+
+      expect(decoded.header.numberPackets, equals(0));
+      expect(decoded.entries, isEmpty);
+    });
+
+    test('reads packet size and frame-count pairs when frames vary', () {
+      final AudioFormat audioFormat = AudioFormat(
+        sampleRate: 48000,
+        formatID: FourByteString('opus'),
+        formatFlags: 0,
+        bytesPerPacket: 0,
+        framesPerPacket: 0,
+        channelsPerPacket: 1,
+        bitsPerChannel: 0,
+      );
+      final PacketTable packetTable = PacketTable(
+        header: PacketTableHeader(
+          numberPackets: 2,
+          numberValidFrames: 1440,
+          primingFrames: 0,
+          remainderFrames: 0,
+        ),
+        entries: <int>[5, 128],
+        frameEntries: <int>[480, 960],
+      );
+      final CafFile cafFile = CafFile(
+        fileHeader: FileHeader(
+          fileType: FourByteString('caff'),
+          fileVersion: 1,
+          fileFlags: 0,
+        ),
+        chunks: <Chunk>[
+          Chunk(
+            header: ChunkHeader(
+              chunkType: ChunkTypes.audioDescription,
+              chunkSize: 32,
+            ),
+            contents: audioFormat,
+          ),
+          Chunk(
+            header: ChunkHeader(
+              chunkType: ChunkTypes.packetTable,
+              chunkSize: packetTable.encode().length,
+            ),
+            contents: packetTable,
+          ),
+        ],
+      );
+
+      final Uint8List bytes = cafFile.encode();
+      final PacketTable decoded = CafReader('unused').readPacketTable(bytes);
+
+      expect(decoded.entries, equals(packetTable.entries));
+      expect(decoded.frameEntries, equals(packetTable.frameEntries));
+    });
+
+    test('reads frame-count-only packet tables when packet sizes are constant',
+        () {
+      final AudioFormat audioFormat = AudioFormat(
+        sampleRate: 48000,
+        formatID: FourByteString('opus'),
+        formatFlags: 0,
+        bytesPerPacket: 3,
+        framesPerPacket: 0,
+        channelsPerPacket: 1,
+        bitsPerChannel: 0,
+      );
+      final PacketTable packetTable = PacketTable(
+        header: PacketTableHeader(
+          numberPackets: 2,
+          numberValidFrames: 1440,
+          primingFrames: 0,
+          remainderFrames: 0,
+        ),
+        entries: const <int>[],
+        frameEntries: <int>[480, 960],
+      );
+      final CafFile cafFile = CafFile(
+        fileHeader: FileHeader(
+          fileType: FourByteString('caff'),
+          fileVersion: 1,
+          fileFlags: 0,
+        ),
+        chunks: <Chunk>[
+          Chunk(
+            header: ChunkHeader(
+              chunkType: ChunkTypes.audioDescription,
+              chunkSize: 32,
+            ),
+            contents: audioFormat,
+          ),
+          Chunk(
+            header: ChunkHeader(
+              chunkType: ChunkTypes.packetTable,
+              chunkSize: packetTable.encode().length,
+            ),
+            contents: packetTable,
+          ),
+        ],
+      );
+
+      final Uint8List bytes = cafFile.encode();
+      final PacketTable decoded = CafReader('unused').readPacketTable(bytes);
+
+      expect(decoded.entries, isEmpty);
+      expect(decoded.frameEntries, equals(packetTable.frameEntries));
+    });
+
+    test('throws for malformed packet size and frame-count pairs', () {
+      final AudioFormat audioFormat = AudioFormat(
+        sampleRate: 48000,
+        formatID: FourByteString('opus'),
+        formatFlags: 0,
+        bytesPerPacket: 0,
+        framesPerPacket: 0,
+        channelsPerPacket: 1,
+        bitsPerChannel: 0,
+      );
+      final Uint8List validPacketTable = PacketTable(
+        header: PacketTableHeader(
+          numberPackets: 2,
+          numberValidFrames: 1440,
+          primingFrames: 0,
+          remainderFrames: 0,
+        ),
+        entries: <int>[5, 128],
+        frameEntries: <int>[480, 960],
+      ).encode();
+      final CafFile cafFile = CafFile(
+        fileHeader: FileHeader(
+          fileType: FourByteString('caff'),
+          fileVersion: 1,
+          fileFlags: 0,
+        ),
+        chunks: <Chunk>[
+          Chunk(
+            header: ChunkHeader(
+              chunkType: ChunkTypes.audioDescription,
+              chunkSize: 32,
+            ),
+            contents: audioFormat,
+          ),
+          Chunk(
+            header: ChunkHeader(
+              chunkType: ChunkTypes.packetTable,
+              chunkSize: validPacketTable.length,
+            ),
+            contents: PacketTable(
+              header: PacketTableHeader(
+                numberPackets: 2,
+                numberValidFrames: 1440,
+                primingFrames: 0,
+                remainderFrames: 0,
+              ),
+              entries: <int>[5, 128],
+              frameEntries: <int>[480, 960],
+            ),
+          ),
+        ],
+      );
+      final Uint8List bytes = cafFile.encode();
+      final Uint8List malformedBytes = bytes.sublist(0, bytes.length - 1);
+      ByteData.sublistView(malformedBytes, 56, 64)
+          .setInt64(0, validPacketTable.length - 1);
+
+      expect(
+        () => CafReader('unused').readPacketTable(malformedBytes),
+        throwsException,
       );
     });
   });
